@@ -1,16 +1,20 @@
 // Quiet Ferry: a selective, small-ticket paper trader for pump.fun bonding curves.
 //
 // Design notes (from the shape of this market, not from any single window):
-//  - Most coins bleed after a burst of buying; the median follow-through is negative and
-//    only a fat right tail pays. So entries demand strong-but-not-extended buy flow on
-//    already-liquid curves, losers are cut quickly, and winners are given a trailing
-//    exit instead of a fixed take-profit so the tail can actually arrive.
-//  - Round-trip fees (~1.25% a side) plus the per-order tx fee punish churn, so tickets
-//    are few and sized to the curve (never near the 1%-of-real-reserve cap).
+//  - Generic momentum buying is a trap here: after a burst of small buys on a mature
+//    curve the median coin keeps bleeding, and round-trip fees (~1.25% a side) finish
+//    the job. The one flow event that reliably continues is a single large buy into a
+//    young, still-small curve: somebody committing real size at launch tends to be
+//    followed, while the same buy into a mature curve is usually exit liquidity.
+//  - So the main sleeve follows whale buys (>= 1.5 SOL) on young curves only, and
+//    because the per-batch cap is 1% of real reserves, it builds the position in
+//    staged top-ups over the next minute while price holds up, instead of one ticket.
+//  - Losers are cut at -6% mark-to-cost, winners run behind a trailing exit; a trade
+//    that has not proved itself in ~4 minutes is closed. Tickets stay small and at
+//    most three main positions run at once, so drawdown stays shallow by construction.
 //  - The 20-coin / 0.01 SOL round-trip guardrail is handled by a separate qualification
 //    sleeve: tiny 0.012 SOL round trips on the most liquid curves available, sold as
-//    soon as the buy fill is known. Its expected cost is roughly the fees on 0.24 SOL
-//    of volume, and it never blocks more than two of the five position slots.
+//    soon as the buy fill is known. It never blocks more than two of five slots.
 //  - Everything is deterministic: decisions depend only on batch contents and slots.
 
 import { runBot, LAMPORTS_PER_SOL } from './vendor/makefun-bot.ts';
@@ -24,24 +28,22 @@ const QUAL_TICKET = 12_000_000n; // 0.012 SOL, just over the guardrail minimum
 const QUAL_MIN_REAL = 3 * SOL; // cap is 1% of real reserve, so 0.012 needs >=1.2 SOL
 const QUAL_MAX_CONCURRENT = 2;
 
-// ---- main sleeve ----
+// ---- main sleeve: follow large buys into young curves ----
 const MAIN_MAX_CONCURRENT = 3;
-const MAIN_MIN_REAL = 20 * SOL;
-const MAIN_MAX_REAL = 72 * SOL; // near-complete curves gap too violently
-const MAIN_TICKET_CAP = 0.22 * SOL;
-const TRAIL_SLOTS = 60; // flow window: ~24 seconds of chain time
-const MIN_TRAIL_TRADES = 8;
-const MIN_BUYERS = 6;
-const MIN_BUY_SHARE = 0.85;
-const MIN_TRAIL_BUY_SOL = 1.6;
-const MAX_TRAIL_RISE = 0.10; // strong flow, price not yet extended
-const MIN_AGE_SLOTS = 3000; // skip the first ~7 minutes of a coin's life
+const WHALE_MIN_SOL = 1.5; // single buy that counts as committed size
+const MAX_AGE_SLOTS = 600; // launch window only (~4 minutes)
+const MIN_REAL = 1.5 * SOL;
+const MAX_REAL = 20 * SOL; // mature curves: a whale buy there is exit liquidity
+const MAX_TRAIL_RISE = 0.3; // price over the trailing minute, not already vertical
+const POSITION_CAP = 0.25 * SOL; // total cost per main position, top-ups included
+const TOPUP_EVERY_SLOTS = 15;
+const TOPUP_WINDOW_SLOTS = 150; // only build while the launch is still fresh
 const STOP_RATIO = 0.94; // mark value / cost, fees already inside cost
 const TRAIL_ARM = 1.12; // trailing exit arms after +12%
-const TRAIL_GIVEBACK = 0.88; // ...and exits 12% below the peak mark
-const TAKE_PROFIT = 1.7;
-const TIME_STOP_SLOTS = 900; // ~6 minutes to prove itself
-const HARD_HOLD_SLOTS = 3000;
+const TRAIL_GIVEBACK = 0.9; // ...and exits 10% below the peak mark
+const TAKE_PROFIT = 1.8;
+const TIME_STOP_SLOTS = 600; // ~4 minutes to prove itself
+const HARD_HOLD_SLOTS = 2400;
 const DEAD_SLOTS = 600; // no trades at all while underwater: leave
 const MINT_COOLDOWN = 1500;
 const EQUITY_FLOOR = 8.5 * SOL; // stop opening main trades if equity sags here
@@ -51,7 +53,6 @@ interface Tick {
   price: number; // lamports per token base unit
   buySol: number;
   sellSol: number;
-  user: string;
 }
 
 interface Held {
@@ -59,6 +60,7 @@ interface Held {
   decidedSlot: number;
   peakRatio: number;
   sellSent: boolean;
+  lastTopupSlot: number;
 }
 
 const ticks = new Map<string, Tick[]>();
@@ -68,7 +70,6 @@ const orderKind = new Map<string, 'qual' | 'main'>();
 const buyFilled = new Map<string, bigint>();
 const sellFilled = new Set<string>();
 const cooldownUntil = new Map<string, number>();
-let firstSlot = -1;
 let seq = 0;
 
 function priceOf(vq: bigint, vt: bigint): number {
@@ -83,18 +84,11 @@ function qualDoneCount(): number {
   return n;
 }
 
-function qualInFlight(): number {
+function countKind(kind: 'qual' | 'main', state: BotState): number {
   let n = 0;
-  for (const h of held.values()) if (h.kind === 'qual') n++;
-  return n;
-}
-
-function mainInFlight(state: BotState): number {
-  let n = 0;
-  for (const h of held.values()) if (h.kind === 'main') n++;
-  // buys still pending count too, via state
+  for (const h of held.values()) if (h.kind === kind) n++;
   for (const p of state.pending.values()) {
-    if (p.order.side === 'buy' && orderKind.get(p.order.client_id) === 'main' && !held.has(p.order.mint)) n++;
+    if (p.order.side === 'buy' && orderKind.get(p.order.client_id) === kind && !held.has(p.order.mint)) n++;
   }
   return n;
 }
@@ -110,7 +104,6 @@ function equity(state: BotState): number {
 
 await runBot({
   onBatch(state: BotState, batch: Batch): OrderInput[] {
-    if (firstSlot < 0) firstSlot = batch.slot;
     const orders: OrderInput[] = [];
     const slot = batch.slot;
 
@@ -124,14 +117,14 @@ await runBot({
         continue;
       }
       if (f.side === 'buy') {
-        const prev = buyFilled.get(f.mint) ?? 0n;
-        buyFilled.set(f.mint, prev + BigInt(f.quote_lamports));
+        buyFilled.set(f.mint, (buyFilled.get(f.mint) ?? 0n) + BigInt(f.quote_lamports));
         if (!held.has(f.mint)) {
           held.set(f.mint, {
             kind: orderKind.get(f.client_id) ?? 'main',
             decidedSlot: f.decided_slot,
             peakRatio: 1,
             sellSent: false,
+            lastTopupSlot: f.decided_slot,
           });
         }
       } else {
@@ -144,19 +137,23 @@ await runBot({
     }
     // positions the harness closed for us (complete/flatten) leave `held`;
     // a mint whose buy is still pending keeps its slot reservation
-    const pendingNow = new Set<string>();
-    for (const p of state.pending.values()) pendingNow.add(p.order.mint);
+    const pendingMints = new Set<string>();
+    for (const p of state.pending.values()) pendingMints.add(p.order.mint);
     for (const mint of [...held.keys()]) {
-      if (!state.positions.has(mint) && !pendingNow.has(mint)) held.delete(mint);
+      if (!state.positions.has(mint) && !pendingMints.has(mint)) held.delete(mint);
     }
 
-    // --- record this batch's trades ---
+    // --- record this batch's trades; note whale buys for entry ---
     const tradedNow = new Set<string>();
+    const whaleBuys = new Map<string, number>(); // mint -> largest single buy (SOL)
     for (const e of batch.events) {
       if (e.event !== 'TradeEvent') continue;
       tradedNow.add(e.mint);
       lastTradeSlot.set(e.mint, e.slot);
       const q = Number(BigInt(e.quote_amount)) / SOL;
+      if (e.is_buy && q >= WHALE_MIN_SOL) {
+        whaleBuys.set(e.mint, Math.max(whaleBuys.get(e.mint) ?? 0, q));
+      }
       let arr = ticks.get(e.mint);
       if (!arr) {
         arr = [];
@@ -167,16 +164,11 @@ await runBot({
         price: priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves)),
         buySol: e.is_buy ? q : 0,
         sellSol: e.is_buy ? 0 : q,
-        user: e.user,
       });
-      // keep only a trailing window plus a little slack
       while (arr.length > 0 && arr[0].slot < slot - 400) arr.shift();
     }
 
-    const pendingMints = new Set<string>();
-    for (const p of state.pending.values()) pendingMints.add(p.order.mint);
-
-    // --- exits ---
+    // --- exits and top-ups on held positions ---
     for (const [mint, pos] of state.positions) {
       const h = held.get(mint);
       if (!h || h.sellSent || pendingMints.has(mint)) continue;
@@ -207,27 +199,57 @@ await runBot({
         exit = true;
         slippage = 1500;
       }
-      if (exit && orders.length < 16) {
-        h.sellSent = true;
-        orders.push({
-          side: 'sell',
-          mint,
-          token_amount: pos.token_amount,
-          max_slippage_bps: slippage,
-          client_id: `s${++seq}`,
-        });
+      if (exit) {
+        if (orders.length < 16) {
+          h.sellSent = true;
+          orders.push({
+            side: 'sell',
+            mint,
+            token_amount: pos.token_amount,
+            max_slippage_bps: slippage,
+            client_id: `s${++seq}`,
+          });
+        }
+        continue;
+      }
+      // staged build: top up a fresh main position while price holds and the
+      // curve is still young, respecting the 1%-of-real cap each batch
+      if (
+        h.kind === 'main' &&
+        age <= TOPUP_WINDOW_SLOTS &&
+        slot - h.lastTopupSlot >= TOPUP_EVERY_SLOTS &&
+        ratio >= 0.97 &&
+        Number(pos.cost_lamports) < POSITION_CAP &&
+        curve.created_slot !== null &&
+        slot - curve.created_slot <= MAX_AGE_SLOTS + TOPUP_WINDOW_SLOTS
+      ) {
+        const cap = state.maxBuyLamports(mint);
+        const room = BigInt(Math.floor(POSITION_CAP)) - pos.cost_lamports;
+        const ticket = cap * 95n / 100n < room ? cap * 95n / 100n : room;
+        if (ticket >= 10_000_000n && state.freeCashLamports() > ticket + 1_000_000n && orders.length < 16) {
+          const id = `t${++seq}`;
+          orderKind.set(id, 'main');
+          h.lastTopupSlot = slot;
+          orders.push({
+            side: 'buy',
+            mint,
+            quote_lamports: ticket,
+            max_slippage_bps: 800,
+            client_id: id,
+          });
+        }
       }
     }
 
+    const buysSent = () => orders.filter((o) => o.side === 'buy').length;
     const committed = state.committedPositionCount();
-    const freeCash = state.freeCashLamports();
 
     // --- qualification sleeve: cheapest liquid round trips first ---
-    if (qualDoneCount() + qualInFlight() < QUAL_TARGET && qualInFlight() < QUAL_MAX_CONCURRENT) {
+    if (qualDoneCount() + countKind('qual', state) < QUAL_TARGET && countKind('qual', state) < QUAL_MAX_CONCURRENT) {
       const candidates: { mint: string; real: number }[] = [];
       for (const mint of tradedNow) {
         if (held.has(mint) || pendingMints.has(mint) || state.positions.has(mint)) continue;
-        if ((buyFilled.get(mint) ?? 0n) >= 10_000_000n) continue; // already counted / in progress
+        if ((buyFilled.get(mint) ?? 0n) >= 10_000_000n) continue;
         const c = state.curves.get(mint);
         if (!c || c.complete) continue;
         const real = Number(c.real_quote_reserves);
@@ -236,13 +258,13 @@ await runBot({
       }
       candidates.sort((a, b) => b.real - a.real);
       for (const cand of candidates) {
-        if (qualDoneCount() + qualInFlight() >= QUAL_TARGET) break;
-        if (qualInFlight() >= QUAL_MAX_CONCURRENT) break;
-        if (committed + orders.filter((o) => o.side === 'buy').length >= 5) break;
-        if (freeCash < QUAL_TICKET + 1_000_000n) break;
+        if (qualDoneCount() + countKind('qual', state) >= QUAL_TARGET) break;
+        if (countKind('qual', state) >= QUAL_MAX_CONCURRENT) break;
+        if (committed + buysSent() >= 5) break;
+        if (state.freeCashLamports() < QUAL_TICKET + 1_000_000n) break;
         const id = `q${++seq}`;
         orderKind.set(id, 'qual');
-        held.set(cand.mint, { kind: 'qual', decidedSlot: slot, peakRatio: 1, sellSent: false });
+        held.set(cand.mint, { kind: 'qual', decidedSlot: slot, peakRatio: 1, sellSent: false, lastTopupSlot: slot });
         orders.push({
           side: 'buy',
           mint: cand.mint,
@@ -253,52 +275,36 @@ await runBot({
       }
     }
 
-    // --- main sleeve: one best signal per batch ---
-    if (
-      mainInFlight(state) < MAIN_MAX_CONCURRENT &&
-      committed + orders.filter((o) => o.side === 'buy').length < 5 &&
-      equity(state) > EQUITY_FLOOR
-    ) {
-      let best: { mint: string; score: number; ticket: bigint } | null = null;
-      for (const mint of tradedNow) {
+    // --- main sleeve: follow the largest whale buy on a young curve ---
+    if (countKind('main', state) < MAIN_MAX_CONCURRENT && committed + buysSent() < 5 && equity(state) > EQUITY_FLOOR) {
+      let best: { mint: string; whale: number; ticket: bigint } | null = null;
+      for (const [mint, whale] of whaleBuys) {
         if (held.has(mint) || pendingMints.has(mint) || state.positions.has(mint)) continue;
         if ((cooldownUntil.get(mint) ?? 0) > slot) continue;
         const c = state.curves.get(mint);
         if (!c || c.complete || c.created_slot === null) continue;
-        if (slot - c.created_slot < MIN_AGE_SLOTS) continue;
+        if (slot - c.created_slot > MAX_AGE_SLOTS) continue;
         const real = Number(c.real_quote_reserves);
-        if (real < MAIN_MIN_REAL || real > MAIN_MAX_REAL) continue;
+        if (real < MIN_REAL || real > MAX_REAL) continue;
         const arr = ticks.get(mint);
-        if (!arr) continue;
-        const win = arr.filter((t) => t.slot >= slot - TRAIL_SLOTS);
-        if (win.length < MIN_TRAIL_TRADES) continue;
-        let buy = 0;
-        let sell = 0;
-        const buyers = new Set<string>();
-        for (const t of win) {
-          buy += t.buySol;
-          sell += t.sellSol;
-          if (t.buySol > 0) buyers.add(t.user);
+        if (arr && arr.length > 1) {
+          const win = arr.filter((t) => t.slot >= slot - 150);
+          if (win.length > 1 && win[win.length - 1].price / win[0].price - 1 > MAX_TRAIL_RISE) continue;
         }
-        if (buy < MIN_TRAIL_BUY_SOL || buyers.size < MIN_BUYERS) continue;
-        const share = buy / (buy + sell + 1e-9);
-        if (share < MIN_BUY_SHARE) continue;
-        const rise = win[win.length - 1].price / win[0].price - 1;
-        if (rise < 0 || rise > MAX_TRAIL_RISE) continue;
-        const ticket = BigInt(Math.floor(Math.min(MAIN_TICKET_CAP, real * 0.009)));
-        if (ticket < 100_000_000n) continue;
-        const score = share * Math.log1p(buy) * Math.min(2, real / (20 * SOL));
-        if (!best || score > best.score) best = { mint, score, ticket };
+        const cap = state.maxBuyLamports(mint);
+        const ticket = cap * 95n / 100n;
+        if (ticket < 10_000_000n) continue;
+        if (!best || whale > best.whale) best = { mint, whale, ticket };
       }
-      if (best && freeCash > best.ticket + 1_000_000n) {
+      if (best && state.freeCashLamports() > best.ticket + 1_000_000n) {
         const id = `m${++seq}`;
         orderKind.set(id, 'main');
-        held.set(best.mint, { kind: 'main', decidedSlot: slot, peakRatio: 1, sellSent: false });
+        held.set(best.mint, { kind: 'main', decidedSlot: slot, peakRatio: 1, sellSent: false, lastTopupSlot: slot });
         orders.push({
           side: 'buy',
           mint: best.mint,
           quote_lamports: best.ticket,
-          max_slippage_bps: 400,
+          max_slippage_bps: 800,
           client_id: id,
         });
       }
