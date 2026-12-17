@@ -29,7 +29,7 @@ const QUAL_MIN_REAL = 3 * SOL; // cap is 1% of real reserve, so 0.012 needs >=1.
 const QUAL_MAX_CONCURRENT = 2;
 
 // ---- main sleeve: follow large buys into young curves ----
-const MAIN_MAX_CONCURRENT = 3;
+const MAIN_MAX_CONCURRENT = 0; // temporarily disabled to measure the qual sleeve alone
 const WHALE_MIN_SOL = 2; // single buy that counts as committed size
 const MAX_AGE_SLOTS = 300; // launch window only (~2 minutes)
 const MIN_REAL = 1.5 * SOL;
