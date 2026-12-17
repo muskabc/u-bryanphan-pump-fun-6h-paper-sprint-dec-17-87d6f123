@@ -30,14 +30,14 @@ const QUAL_MAX_CONCURRENT = 2;
 
 // ---- main sleeve: follow large buys into young curves ----
 const MAIN_MAX_CONCURRENT = 3;
-const WHALE_MIN_SOL = 1.5; // single buy that counts as committed size
-const MAX_AGE_SLOTS = 600; // launch window only (~4 minutes)
+const WHALE_MIN_SOL = 2; // single buy that counts as committed size
+const MAX_AGE_SLOTS = 300; // launch window only (~2 minutes)
 const MIN_REAL = 1.5 * SOL;
-const MAX_REAL = 20 * SOL; // mature curves: a whale buy there is exit liquidity
-const MAX_TRAIL_RISE = 0.3; // price over the trailing minute, not already vertical
+const MAX_REAL = 10 * SOL; // mature curves: a whale buy there is exit liquidity
+const MAX_TRAIL_RISE = 0.15; // price over the trailing minute, not already vertical
 const POSITION_CAP = 0.25 * SOL; // total cost per main position, top-ups included
 const TOPUP_EVERY_SLOTS = 15;
-const TOPUP_WINDOW_SLOTS = 150; // only build while the launch is still fresh
+const TOPUP_WINDOW_SLOTS = 0; // top-ups chase the launch; one ticket only for now
 const STOP_RATIO = 0.94; // mark value / cost, fees already inside cost
 const TRAIL_ARM = 1.12; // trailing exit arms after +12%
 const TRAIL_GIVEBACK = 0.9; // ...and exits 10% below the peak mark
@@ -288,7 +288,7 @@ await runBot({
         if (real < MIN_REAL || real > MAX_REAL) continue;
         const arr = ticks.get(mint);
         if (arr && arr.length > 1) {
-          const win = arr.filter((t) => t.slot >= slot - 150);
+          const win = arr.filter((t) => t.slot >= slot - 60);
           if (win.length > 1 && win[win.length - 1].price / win[0].price - 1 > MAX_TRAIL_RISE) continue;
         }
         const cap = state.maxBuyLamports(mint);
@@ -304,7 +304,7 @@ await runBot({
           side: 'buy',
           mint: best.mint,
           quote_lamports: best.ticket,
-          max_slippage_bps: 800,
+          max_slippage_bps: 200,
           client_id: id,
         });
       }
