@@ -35,13 +35,14 @@ const QUAL_MAX_CONCURRENT = 2;
 // downside capped at the ticket, upside left open behind a wide trailing exit.
 // A hard equity floor caps the total lottery budget.
 const MAIN_MAX_CONCURRENT = 3;
-const WHALE_MIN_SOL = 2; // single buy that counts as committed size
+const WHALE_MIN_SOL = 3; // single buy that counts as committed size
 const MAX_AGE_SLOTS = 300; // launch window only (~2 minutes)
-const MIN_REAL = 2 * SOL;
+const MIN_REAL = 4 * SOL;
 const MAX_REAL = 12 * SOL;
 const MAX_TRAIL_RISE = 0.2;
 const LONG_WINDOW = 60;
-const POSITION_CAP = 0.08 * SOL; // one small ticket per position
+const POSITION_CAP = 0.1 * SOL; // one small ticket per position
+const MAX_MAIN_TICKETS = 8; // total lottery budget across the whole window
 const TOPUP_EVERY_SLOTS = 15;
 const TOPUP_WINDOW_SLOTS = 0; // one ticket per position
 const STOP_RATIO = 0.45; // only abandon a coin that has truly collapsed
@@ -77,6 +78,7 @@ const buyFilled = new Map<string, bigint>();
 const sellFilled = new Set<string>();
 const cooldownUntil = new Map<string, number>();
 let seq = 0;
+let mainTicketsOpened = 0;
 
 function priceOf(vq: bigint, vt: bigint): number {
   return vt === 0n ? 0 : Number(vq) / Number(vt);
@@ -280,7 +282,7 @@ await runBot({
     }
 
     // --- main sleeve: largest whale buy on a young curve this batch ---
-    if (countKind('main', state) < MAIN_MAX_CONCURRENT && committed + buysSent() < 5 && equity(state) > EQUITY_FLOOR) {
+    if (mainTicketsOpened < MAX_MAIN_TICKETS && countKind('main', state) < MAIN_MAX_CONCURRENT && committed + buysSent() < 5 && equity(state) > EQUITY_FLOOR) {
       let best: { mint: string; score: number; ticket: bigint } | null = null;
       for (const [mint, whale] of whaleBuys) {
         if (held.has(mint) || pendingMints.has(mint) || state.positions.has(mint)) continue;
@@ -303,6 +305,7 @@ await runBot({
       }
       if (best && state.freeCashLamports() > best.ticket + 1_000_000n) {
         const id = `m${++seq}`;
+        mainTicketsOpened++;
         orderKind.set(id, 'main');
         held.set(best.mint, { kind: 'main', decidedSlot: slot, peakRatio: 1, sellSent: false, lastTopupSlot: slot });
         orders.push({
