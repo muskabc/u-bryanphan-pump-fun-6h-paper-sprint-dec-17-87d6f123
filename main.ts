@@ -304,7 +304,7 @@ await runBot({
           side: 'buy',
           mint: best.mint,
           quote_lamports: best.ticket,
-          max_slippage_bps: 200,
+          max_slippage_bps: 3000,
           client_id: id,
         });
       }
