@@ -28,32 +28,31 @@ const QUAL_TICKET = 12_000_000n; // 0.012 SOL, just over the guardrail minimum
 const QUAL_MIN_REAL = 3 * SOL; // cap is 1% of real reserve, so 0.012 needs >=1.2 SOL
 const QUAL_MAX_CONCURRENT = 2;
 
-// ---- main sleeve: slow, asymmetric bets on liquid mature curves ----
-// Launch-chasing dies in execution (2-slot latency into a frenzy, adverse
-// selection from any slippage guard), so main trades only happen where minutes
-// of lag do not matter: a liquid curve that has sold off hard and is stabilising,
-// or a whale committing size to an already-mature curve.
+// ---- main sleeve: convex lottery tickets on young whale buys ----
+// This market is negative-sum after fees for any churn strategy: momentum,
+// dip-buying and launch-chasing with tight stops all bleed. What survives is
+// convexity: a small fixed ticket following committed size into a young curve,
+// downside capped at the ticket, upside left open behind a wide trailing exit.
+// A hard equity floor caps the total lottery budget.
 const MAIN_MAX_CONCURRENT = 3;
 const WHALE_MIN_SOL = 2; // single buy that counts as committed size
-const MIN_AGE_SLOTS = 5000; // mature curves only (~33 minutes old)
-const MIN_REAL = 15 * SOL;
-const MAX_REAL = 72 * SOL;
-const DIP_MIN = 0.12; // sold off at least this much over the long window...
-const DIP_MAX = 0.4; // ...but not in freefall collapse
-const LONG_WINDOW = 1500; // ~10 minutes
-const SHORT_WINDOW = 150; // ~1 minute: must be stabilising, buyers stepping in
-const POSITION_CAP = 0.4 * SOL; // total cost per main position
+const MAX_AGE_SLOTS = 300; // launch window only (~2 minutes)
+const MIN_REAL = 2 * SOL;
+const MAX_REAL = 12 * SOL;
+const MAX_TRAIL_RISE = 0.2;
+const LONG_WINDOW = 60;
+const POSITION_CAP = 0.08 * SOL; // one small ticket per position
 const TOPUP_EVERY_SLOTS = 15;
 const TOPUP_WINDOW_SLOTS = 0; // one ticket per position
-const STOP_RATIO = 0.92; // mark value / cost, fees already inside cost
-const TRAIL_ARM = 1.15; // trailing exit arms after +15%
-const TRAIL_GIVEBACK = 0.88; // ...and exits 12% below the peak mark
-const TAKE_PROFIT = 1.8;
-const TIME_STOP_SLOTS = 4500; // ~30 minutes to prove itself
-const HARD_HOLD_SLOTS = 9000;
-const DEAD_SLOTS = 600; // no trades at all while underwater: leave
-const MINT_COOLDOWN = 1500;
-const EQUITY_FLOOR = 8.5 * SOL; // stop opening main trades if equity sags here
+const STOP_RATIO = 0.45; // only abandon a coin that has truly collapsed
+const TRAIL_ARM = 1.5; // trailing exit arms after +50%
+const TRAIL_GIVEBACK = 0.6; // ...and exits 40% below the peak mark
+const TAKE_PROFIT = 100; // no fixed cap; the trailing exit handles winners
+const TIME_STOP_SLOTS = 6000; // ~40 minutes, then recycle the slot
+const HARD_HOLD_SLOTS = 12000;
+const DEAD_SLOTS = 1500; // no trades at all while underwater: leave
+const MINT_COOLDOWN = 100000; // one ticket per coin, ever
+const EQUITY_FLOOR = 9.55 * SOL; // lottery budget: stop opening below this
 
 interface Tick {
   slot: number;
@@ -200,7 +199,7 @@ await runBot({
         slippage = 1200;
       } else if (age >= HARD_HOLD_SLOTS) {
         exit = true;
-      } else if (age >= TIME_STOP_SLOTS && ratio < 1.03) {
+      } else if (age >= TIME_STOP_SLOTS && h.peakRatio < TRAIL_ARM) {
         exit = true;
       } else if (ratio < 1 && slot - (lastTradeSlot.get(mint) ?? slot) >= DEAD_SLOTS) {
         exit = true;
@@ -280,45 +279,27 @@ await runBot({
       }
     }
 
-    // --- main sleeve: best dip-stabilisation or mature-whale signal this batch ---
+    // --- main sleeve: largest whale buy on a young curve this batch ---
     if (countKind('main', state) < MAIN_MAX_CONCURRENT && committed + buysSent() < 5 && equity(state) > EQUITY_FLOOR) {
       let best: { mint: string; score: number; ticket: bigint } | null = null;
-      for (const mint of tradedNow) {
+      for (const [mint, whale] of whaleBuys) {
         if (held.has(mint) || pendingMints.has(mint) || state.positions.has(mint)) continue;
         if ((cooldownUntil.get(mint) ?? 0) > slot) continue;
         const c = state.curves.get(mint);
         if (!c || c.complete || c.created_slot === null) continue;
-        if (slot - c.created_slot < MIN_AGE_SLOTS) continue;
+        if (slot - c.created_slot > MAX_AGE_SLOTS) continue;
         const real = Number(c.real_quote_reserves);
         if (real < MIN_REAL || real > MAX_REAL) continue;
         const arr = ticks.get(mint);
-        if (!arr || arr.length < 10) continue;
-        const longWin = arr.filter((t) => t.slot >= slot - LONG_WINDOW);
-        const shortWin = arr.filter((t) => t.slot >= slot - SHORT_WINDOW);
-        if (longWin.length < 15 || shortWin.length < 6) continue;
-        let buy = 0;
-        let sell = 0;
-        for (const t of shortWin) {
-          buy += t.buySol;
-          sell += t.sellSol;
-        }
-        const buyShare = buy / (buy + sell + 1e-9);
-        const dip = 1 - longWin[longWin.length - 1].price / longWin[0].price;
-        const shortCh = shortWin[shortWin.length - 1].price / shortWin[0].price - 1;
-        const whale = whaleBuys.get(mint) ?? 0;
-        let score = 0;
-        if (dip >= DIP_MIN && dip <= DIP_MAX && buyShare >= 0.55 && shortCh > -0.03 && shortCh < 0.1) {
-          score = dip * buyShare; // stabilising dip
-        } else if (whale >= WHALE_MIN_SOL && real >= 20 * SOL && shortCh < 0.15) {
-          score = 0.1 + whale / 20; // mature whale commitment
-        } else {
-          continue;
+        if (arr && arr.length > 1) {
+          const win = arr.filter((t) => t.slot >= slot - LONG_WINDOW);
+          if (win.length > 1 && win[win.length - 1].price / win[0].price - 1 > MAX_TRAIL_RISE) continue;
         }
         const cap = state.maxBuyLamports(mint);
         const capTicket = cap * 95n / 100n;
         const ticket = capTicket < BigInt(Math.floor(POSITION_CAP)) ? capTicket : BigInt(Math.floor(POSITION_CAP));
-        if (ticket < 50_000_000n) continue;
-        if (!best || score > best.score) best = { mint, score, ticket };
+        if (ticket < 15_000_000n) continue;
+        if (!best || whale > best.score) best = { mint, score: whale, ticket };
       }
       if (best && state.freeCashLamports() > best.ticket + 1_000_000n) {
         const id = `m${++seq}`;
@@ -328,7 +309,7 @@ await runBot({
           side: 'buy',
           mint: best.mint,
           quote_lamports: best.ticket,
-          max_slippage_bps: 500,
+          max_slippage_bps: 1500,
           client_id: id,
         });
       }
