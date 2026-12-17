@@ -6,12 +6,12 @@
 //    the job. The one flow event that reliably continues is a single large buy into a
 //    young, still-small curve: somebody committing real size at launch tends to be
 //    followed, while the same buy into a mature curve is usually exit liquidity.
-//  - So the main sleeve follows whale buys (>= 1.5 SOL) on young curves only, and
-//    because the per-batch cap is 1% of real reserves, it builds the position in
-//    staged top-ups over the next minute while price holds up, instead of one ticket.
-//  - Losers are cut at -6% mark-to-cost, winners run behind a trailing exit; a trade
-//    that has not proved itself in ~4 minutes is closed. Tickets stay small and at
-//    most three main positions run at once, so drawdown stays shallow by construction.
+//  - But execution eats the follow-through: 2-slot latency into a launch frenzy and
+//    adverse selection from any slippage guard turn churn versions of that idea
+//    negative. So the main sleeve spends a small capped budget (eight tickets) on
+//    convex bets following whale buys (>= 3 SOL) into young curves: downside capped
+//    at the ticket, upside left open behind a wide trailing exit, no tight stop to
+//    shake the position out before the tail can arrive.
 //  - The 20-coin / 0.01 SOL round-trip guardrail is handled by a separate qualification
 //    sleeve: tiny 0.012 SOL round trips on the most liquid curves available, sold as
 //    soon as the buy fill is known. It never blocks more than two of five slots.
@@ -41,7 +41,7 @@ const MIN_REAL = 4 * SOL;
 const MAX_REAL = 12 * SOL;
 const MAX_TRAIL_RISE = 0.2;
 const LONG_WINDOW = 60;
-const POSITION_CAP = 0.1 * SOL; // one small ticket per position
+const POSITION_CAP = 0.05 * SOL; // one small ticket per position
 const MAX_MAIN_TICKETS = 8; // total lottery budget across the whole window
 const TOPUP_EVERY_SLOTS = 15;
 const TOPUP_WINDOW_SLOTS = 0; // one ticket per position
@@ -118,6 +118,9 @@ await runBot({
     // --- fold fills into our bookkeeping ---
     for (const f of batch.fills) {
       if (f.status !== 'filled') {
+        if (f.side === 'buy' && orderKind.get(f.client_id) === 'main' && mainTicketsOpened > 0) {
+          mainTicketsOpened--; // a refused ticket does not spend the budget
+        }
         if (f.side === 'sell') {
           const h = held.get(f.mint);
           if (h) h.sellSent = false; // rejected/failed sell: retry next batch
